@@ -167,11 +167,17 @@ export default function Selector({ cfg }: { cfg: OverlayConfig }) {
       const step = (e.shiftKey ? 10 : 1) / dpr;
       const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
       const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
-      setBox((b) =>
-        b && (e.ctrlKey
-          ? { ...b, w: Math.max(MIN, b.w + dx), h: Math.max(MIN, b.h + dy) }
-          : { ...b, x: b.x + dx, y: b.y + dy }),
-      );
+      const resize = e.ctrlKey;
+      // Kept on this screen, like dragging: an area past the edge can't be captured as framed.
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      setBox((b) => {
+        if (!b) return b;
+        if (resize) {
+          return { ...b, w: Math.min(Math.max(MIN, b.w + dx), vw - b.x), h: Math.min(Math.max(MIN, b.h + dy), vh - b.y) };
+        }
+        return { ...b, x: Math.min(Math.max(b.x + dx, 0), vw - b.w), y: Math.min(Math.max(b.y + dy, 0), vh - b.h) };
+      });
     }
   }
 

@@ -93,3 +93,48 @@ html.view-border #root {
   background: var(--tally-red) !important;
 }
 .rec-border { position: fixed; inset: 0; background: var(--tally-red); pointer-events: none; }
+
+/* Pre-roll: the sign is armed, not lit yet. */
+.recbar-sign.armed {
+  border-color: var(--glass-off-rim);
+  background: var(--glass-off);
+  box-shadow: none;
+  color: #ff6b76;
+  animation: none;
+}
+.recbar-sign.armed .recbar-onair { color: #e8838b; }
+
+/* Countdown tile over the area, readable on any wallpaper or video. */
+.countdown {
+  position: fixed;
+  inset: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  border-radius: 28px;
+  background: rgba(21, 18, 19, 0.9);
+  border: 1px solid var(--glass-off-rim);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.5);
+  pointer-events: none;
+}
+.countdown-n {
+  font-family: var(--font-sign);
+  font-weight: 700;
+  font-size: 120px;
+  line-height: 1;
+  color: #ff6b76;
+  animation: lamp-warmup 380ms steps(1, end) both;
+}
+.countdown-sub {
+  font-family: var(--font-sign);
+  font-weight: 600;
+  font-size: 14px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--n7);
+}
+@media (prefers-reduced-motion: reduce) {
+  .countdown-n { animation: none; }
+}

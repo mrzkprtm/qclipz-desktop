@@ -49,7 +49,7 @@ Pick a screen, drag an area, or choose a window, then hit **ON AIR**. You get an
 > [!NOTE]
 > **"Windows protected your PC"?** The installer isn't code-signed yet, so SmartScreen warns about it. Click **More info → Run anyway**. To check the download, compare its hash with the SHA-256 on the release page:
 > ```powershell
-> Get-FileHash .\QClipz_0.9.2_x64-setup.exe -Algorithm SHA256
+> Get-FileHash .\QClipz_0.9.3_x64-setup.exe -Algorithm SHA256
 > ```
 
 **Requirements:** Windows 10 version 2004 or newer, or Windows 11, 64-bit. The installer adds Microsoft WebView2 if it's missing. FFmpeg is bundled, so there's nothing else to install.
@@ -58,7 +58,7 @@ Pick a screen, drag an area, or choose a window, then hit **ON AIR**. You get an
 
 1. Choose **Full screen**, **Area** or **Window** at the top.
 2. Set resolution, frame rate and audio on the right.
-3. Click **ON AIR** or press **Ctrl+R**. A floating bar with a timecode and **Stop** appears on the screen you're recording.
+3. Click **ON AIR** or press **Ctrl+R**. A short countdown (3 seconds by default; change or turn it off under **Output**) shows over the area, then a floating bar with a timecode and **Stop** appears on the screen you're recording. **Cancel** during the countdown records nothing.
 4. When you stop, the recording opens for review. It's already saved, so crop it or just carry on.
 
 ### Keyboard shortcuts
@@ -81,7 +81,7 @@ Pick a screen, drag an area, or choose a window, then hit **ON AIR**. You get an
 | Gameplay / fast video | 30 fps; use 60 fps only for areas up to 720p |
 | Tutorials, apps, slides | 24–30 fps is plenty |
 
-QClipz runs its encoder below normal priority on purpose. If your PC is busy, it drops a capture frame rather than making the game or video you're recording stutter.
+If Desktop Duplication isn't available and QClipz falls back to another capture method, it runs that encoder below normal priority on purpose: on a busy PC it drops a capture frame rather than making the game or video you're recording stutter.
 
 ## How it works
 
@@ -104,7 +104,8 @@ flowchart LR
     MUX --> MP4
 ```
 
-- **Video:** FFmpeg's `ddagrab` (Windows Desktop Duplication) is tear-free and captures GPU-rendered content (browsers, video players, games) that older GDI-based recorders capture as black. Areas that span two monitors fall back to `gdigrab`.
+- **Video:** FFmpeg's `ddagrab` (Windows Desktop Duplication) is tear-free and captures GPU-rendered content (browsers, video players, games) that older GDI-based recorders capture as black. On laptops with two GPUs it only works from the GPU driving the screen, so QClipz sets its own ffmpeg to the power-saving GPU (like Settings > Graphics > Power saving; a choice you set there is left alone). If Desktop Duplication still can't run, QClipz uses Windows Graphics Capture (`gfxcapture`). Areas that span two monitors, and remote-desktop sessions, fall back to `gdigrab`.
+- **Countdown:** capture starts as soon as you press Record and frames from before the countdown ends are dropped, so ffmpeg's startup is hidden inside the countdown.
 - **Audio:** QClipz captures system sound (WASAPI loopback) and the microphone itself, placing each packet by its capture timestamp on the same clock as the video. Keeping live audio out of the FFmpeg process matters, because FFmpeg paces a screen grab to its live audio inputs, which drops capture to a few fps on slower PCs.
 - **On stop:** the tracks are trimmed to the first video frame, mixed, optionally loudness-boosted (to about −16 LUFS, never quieter), and muxed with the video. The video is copied, not re-encoded.
 - **Staying out of the shot:** QClipz's windows use `WDA_EXCLUDEFROMCAPTURE`. The border is an opaque ring-shaped window, so nothing is drawn over the recorded area.
@@ -126,7 +127,7 @@ Turn on **Boost quiet audio** (on by default). It measures the recording when yo
 <details>
 <summary><b>The recording is black, or a window doesn't show up.</b></summary>
 
-QClipz uses Desktop Duplication, which captures GPU-rendered apps. If an area spans two monitors it falls back to GDI, which can't see some GPU content, so keep areas on one monitor. Minimized windows are restored automatically in Window mode.
+QClipz uses Desktop Duplication (or Windows Graphics Capture), which captures GPU-rendered apps. If an area spans two monitors it falls back to GDI, which can't see some GPU content and shows QClipz's floating bar as a black box, so keep areas on one monitor. Minimized windows are restored automatically in Window mode.
 </details>
 
 <details>
@@ -192,11 +193,14 @@ npm install
 npm run dev:app        # runs with a separate app ID, so it can run next to an installed copy
 ```
 
-The installer bundles FFmpeg as a sidecar. Put a 64-bit build that includes `ddagrab`, libx264 and dshow (for example the gyan.dev *full* build) at:
+The installer bundles FFmpeg as a sidecar, so people who install QClipz never set it up. To build from source, fetch it once (about 100 MB, git-ignored):
 
+```bash
+npm run setup:ffmpeg                                   # downloads the gyan.dev essentials build, checks its SHA-256
+npm run setup:ffmpeg -- -From C:\path\to\ffmpeg.exe    # or copies one you already have
 ```
-src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe
-```
+
+Either way it lands at `src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe`, and the script checks that the build has `ddagrab`, `gdigrab` and libx264.
 
 ```bash
 npm run tauri build    # → src-tauri/target/release/bundle/nsis/QClipz_<version>_x64-setup.exe

@@ -93,7 +93,20 @@ impl Track {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let (rate, channels) = (config.sample_rate(), config.channels());
-        let thread = std::thread::spawn(move || run(device, config, BufWriter::new(file), start, flag));
+        // The stream is built on the capture thread; it reports back whether it started, so a
+        // device that can't be opened is an error now rather than a silent track at the end.
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        let thread = std::thread::spawn(move || run(device, config, BufWriter::new(file), start, flag, ready_tx));
+        let what = match source {
+            Source::System => "system sound",
+            Source::Mic(_) => "the microphone",
+        };
+        let ready = ready_rx.recv().unwrap_or_else(|_| Err("capture thread stopped".into()));
+        if let Err(e) = ready {
+            let _ = thread.join();
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("couldn't start recording {what}: {e}"));
+        }
         Ok(Track { stop, thread: Some(thread), path, format, rate, channels })
     }
 
@@ -134,6 +147,7 @@ fn run(
     mut out: BufWriter<File>,
     start: Instant,
     stop: Arc<AtomicBool>,
+    ready: mpsc::SyncSender<Result<(), String>>,
 ) -> std::io::Result<()> {
     // Each packet carries the moment it was captured (WASAPI's QPC stamp), so it can be
     // placed exactly on the timeline instead of wherever it happened to arrive.
@@ -147,13 +161,18 @@ fn run(
             let captured = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
             let _ = tx.send((captured, data.bytes().to_vec()));
         },
-        |_| {}, // device unplugged etc.: the silence fill below keeps the timeline going
+        |_| {}, // device unplugged mid-recording etc.: the silence fill below keeps the timeline going
         None,
     );
-    // If the stream can't start, still write silence so the recording keeps its length.
-    let _stream = stream.ok().inspect(|s| {
-        let _ = s.play();
-    });
+    let stream = match stream.map_err(|e| e.to_string()).and_then(|s| s.play().map(|_| s).map_err(|e| e.to_string())) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return Ok(());
+        }
+    };
+    let _ = ready.send(Ok(()));
+    let _stream = stream;
 
     let frame = config.channels() as u64 * config.sample_format().sample_size() as u64;
     let rate = config.sample_rate() as f64;

@@ -4,10 +4,14 @@ import { listen } from "@tauri-apps/api/event";
 import "./theme.css";
 import App from "./App";
 import Selector, { type OverlayConfig } from "./Selector";
-import { Border, RecBar, type RecBarConfig } from "./Chrome";
+import { Border, Countdown, RecBar, type CountdownConfig, type RecBarConfig } from "./Chrome";
 
 // Helper windows (overlay, recording bar, border) get a config injected by Rust.
-type Injected = ({ view: "overlay" } & OverlayConfig) | ({ view: "recbar" } & RecBarConfig) | { view: "border" };
+type Injected =
+  | ({ view: "overlay" } & OverlayConfig)
+  | ({ view: "recbar" } & RecBarConfig)
+  | ({ view: "countdown" } & CountdownConfig)
+  | { view: "border" };
 const cfg = (window as { __QCLIPZ__?: Injected }).__QCLIPZ__;
 
 // Overlays are reused between selections; a new config remounts the selector fresh.
@@ -25,6 +29,7 @@ function OverlayHost({ initial }: { initial: OverlayConfig }) {
 function View() {
   if (cfg?.view === "overlay") return <OverlayHost initial={cfg} />;
   if (cfg?.view === "recbar") return <RecBar cfg={cfg} />;
+  if (cfg?.view === "countdown") return <Countdown cfg={cfg} />;
   if (cfg?.view === "border") return <Border />;
   return <App />;
 }

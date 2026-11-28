@@ -2,6 +2,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tauri::{Emitter, Manager};
@@ -16,11 +17,18 @@ struct Session {
     video: PathBuf,
     tracks: Vec<audio::Track>,
     boost: bool,
+    // When the countdown ends and the video begins (ms since the Unix epoch).
+    starts_at_ms: u64,
 }
 
 #[derive(Default)]
 struct Recorder {
     active: Mutex<Option<Session>>,
+    // Desktop Duplication found unusable on this PC (probed at startup, or failed once).
+    dda_broken: AtomicBool,
+    // Set while start_record is between its checks and storing the session (it awaits
+    // ffmpeg's startup in between), so a second start can't slip through and orphan one.
+    starting: AtomicBool,
     // Last finished recording; the only file `discard_recording` may delete.
     last: Mutex<Option<PathBuf>>,
 }
@@ -38,9 +46,13 @@ fn log_tail() -> String {
 
 // ffmpeg without a console window popping up in release builds. Prefers the
 // copy bundled next to the app (installer sidecar), then whatever is on PATH.
+fn bundled_ffmpeg() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?.parent()?.join("ffmpeg.exe");
+    exe.exists().then_some(exe)
+}
+
 fn ffmpeg() -> Command {
-    let bundled = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("ffmpeg.exe")));
-    let mut cmd = Command::new(bundled.filter(|p| p.exists()).unwrap_or_else(|| "ffmpeg".into()));
+    let mut cmd = Command::new(bundled_ffmpeg().unwrap_or_else(|| "ffmpeg".into()));
     cmd.arg("-hide_banner");
     {
         use std::os::windows::process::CommandExt;
@@ -51,7 +63,7 @@ fn ffmpeg() -> Command {
 
 fn spawn_err(e: std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::NotFound {
-        "ffmpeg not found. Install it (winget install Gyan.FFmpeg) and restart QClipz.".into()
+        "QClipz's ffmpeg is missing. Reinstall QClipz to restore it.".into()
     } else {
         format!("spawn ffmpeg: {}", e)
     }
@@ -111,6 +123,9 @@ struct RecordParams {
     // Hide the main window while recording.
     #[serde(default)]
     hide_main: bool,
+    // Count down this long before the video begins (0 = start right away).
+    #[serde(default)]
+    countdown_ms: u64,
 }
 
 fn video_filter(short_side: Option<u32>) -> String {
@@ -125,26 +140,93 @@ fn video_filter(short_side: Option<u32>) -> String {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Backend {
-    // Desktop Duplication: fast, tear-free, sees GPU content. One monitor at a time.
+    // Desktop Duplication: fastest, tear-free, sees GPU content. One monitor at a time, and
+    // only from the GPU driving that monitor, so it fails on many hybrid (Intel + NVIDIA/AMD)
+    // laptops, where ffmpeg runs on the discrete GPU.
     Dda { output: usize, ox: i32, oy: i32 },
-    // GDI: slow and can tear, but can span monitors.
+    // Windows Graphics Capture: works across GPUs and honours exclude-from-capture. One
+    // monitor at a time; crops are distances from each edge of that monitor.
+    Wgc { monitor: isize, left: i32, top: i32, right: i32, bottom: i32 },
+    // GDI: last resort (areas spanning monitors, remote desktop). Slow, draws QClipz's own
+    // excluded windows as black boxes, and makes the cursor flicker.
     Gdi,
 }
 
-fn pick_backend(area: &Rect, outputs: &[win::Rect]) -> Backend {
-    match outputs.iter().position(|o| area.inside(o)) {
-        Some(i) => Backend::Dda { output: i, ox: area.x - outputs[i].left, oy: area.y - outputs[i].top },
-        None => Backend::Gdi,
+impl Backend {
+    fn name(&self) -> &'static str {
+        match self {
+            Backend::Dda { .. } => "dda",
+            Backend::Wgc { .. } => "wgc",
+            Backend::Gdi => "gdi",
+        }
     }
+}
+
+fn wgc_for(area: &Rect, monitors: &[win::Monitor]) -> Option<Backend> {
+    let m = monitors.iter().find(|m| area.inside(&m.rect))?;
+    Some(Backend::Wgc {
+        monitor: m.handle,
+        left: area.x - m.rect.left,
+        top: area.y - m.rect.top,
+        right: m.rect.right - (area.x + area.width as i32),
+        bottom: m.rect.bottom - (area.y + area.height as i32),
+    })
+}
+
+// Capture methods to try for `area`, best first.
+fn backends(area: &Rect, outputs: &[win::Rect], monitors: &[win::Monitor], dda_ok: bool) -> Vec<Backend> {
+    let mut list = Vec::new();
+    if dda_ok && let Some(i) = outputs.iter().position(|o| area.inside(o)) {
+        list.push(Backend::Dda { output: i, ox: area.x - outputs[i].left, oy: area.y - outputs[i].top });
+    }
+    list.extend(wgc_for(area, monitors));
+    list.push(Backend::Gdi);
+    list
+}
+
+// Whether Desktop Duplication works on this PC, fixing the common reason it doesn't.
+// On hybrid laptops (Intel + NVIDIA/AMD) Windows often runs ffmpeg on the discrete GPU, but
+// Desktop Duplication only works from the GPU driving the display. Asking Windows to run our own
+// ffmpeg on the power-saving GPU fixes that; the setting is undone if it doesn't help, and a
+// choice the user made in Settings > Graphics is never changed.
+fn ensure_dda() -> bool {
+    if probe_dda() {
+        return true;
+    }
+    let Some(exe) = bundled_ffmpeg() else { return false };
+    if win::gpu_preference_set(&exe) || !win::prefer_power_saving_gpu(&exe) {
+        return false;
+    }
+    if probe_dda() {
+        return true;
+    }
+    win::clear_gpu_preference(&exe);
+    false
+}
+
+// Whether Desktop Duplication works in ffmpeg on this PC. Checked once in the background at
+// startup, so a recording doesn't spend a second on an attempt that's bound to fail.
+fn probe_dda() -> bool {
+    let out = ffmpeg()
+        .args(["-v", "error", "-filter_complex", "ddagrab=output_idx=0:framerate=5,hwdownload,format=bgra[v]"])
+        .args(["-map", "[v]", "-frames:v", "1", "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .output();
+    out.is_ok_and(|o| o.status.success())
 }
 
 // Video-only capture. Frames are stamped with wall-clock time since `epoch_us`, the same
 // moment the audio tracks count from, so the mux at stop can line them up exactly.
 // (Audio stays out of this process: live audio inputs make ffmpeg pace the screen grab
 // to them, which dropped capture to ~5 fps on slower PCs.)
-fn record_args(b: Backend, p: &RecordParams, area: &Rect, video: &Path, epoch_us: i64) -> Vec<String> {
+// Frames stamped before `cut_s` (the end of the countdown) are dropped, so capture warms up
+// during the countdown and the video begins exactly when it ends.
+fn record_args(b: Backend, p: &RecordParams, area: &Rect, video: &Path, epoch_us: i64, cut_s: f64) -> Vec<String> {
     let mut a: Vec<String> = vec!["-y".into()];
-    let clock = format!("setpts=(RTCTIME-{epoch_us})/(TB*1000000)");
+    let mut clock = format!("setpts=(RTCTIME-{epoch_us})/(TB*1000000)");
+    if cut_s > 0.0 {
+        clock += &format!(",select='gte(t\\,{cut_s:.3})'");
+    }
     // fast_bilinear for the BGRA -> YUV conversion: ~12% less CPU, no visible loss on screen content.
     let swscale = "sws_flags=fast_bilinear;";
     let size = format!("{}x{}", area.width, area.height);
@@ -154,6 +236,10 @@ fn record_args(b: Backend, p: &RecordParams, area: &Rect, video: &Path, epoch_us
     let graph = match b {
         Backend::Dda { output, ox, oy } => format!(
             "ddagrab=output_idx={output}:framerate={fps}:draw_mouse={mouse}:offset_x={ox}:offset_y={oy}:video_size={size},{clock},hwdownload,format=bgra,{vf}[v]",
+            fps = p.fps
+        ),
+        Backend::Wgc { monitor, left, top, right, bottom } => format!(
+            "gfxcapture=hmonitor={monitor}:max_framerate={fps}:capture_cursor={mouse}:crop_left={left}:crop_top={top}:crop_right={right}:crop_bottom={bottom},{clock},hwdownload,format=bgra,{vf}[v]",
             fps = p.fps
         ),
         Backend::Gdi => {
@@ -173,7 +259,7 @@ fn record_args(b: Backend, p: &RecordParams, area: &Rect, video: &Path, epoch_us
 }
 
 // Start ffmpeg; Err if it dies during startup (capture API failure...).
-async fn spawn_recorder(args: &[String]) -> Result<Child, String> {
+async fn spawn_recorder(args: &[String], yield_cpu: bool) -> Result<Child, String> {
     let log_file = std::fs::File::create(log_path()).map_err(|e| format!("open log: {}", e))?;
     let log_file_err = log_file.try_clone().map_err(|e| format!("clone log: {}", e))?;
     let mut child = ffmpeg()
@@ -183,8 +269,15 @@ async fn spawn_recorder(args: &[String]) -> Result<Child, String> {
         .stderr(Stdio::from(log_file_err))
         .spawn()
         .map_err(spawn_err)?;
-    // Keep the user's apps (the thing being recorded) responsive on slow PCs.
-    win::lower_priority(&child);
+    // Keep the user's apps (the thing being recorded) responsive on slow PCs. Not with Desktop
+    // Duplication: at below-normal priority it can starve and never deliver a first frame
+    // (seen on Intel graphics while the CPU is busy), which records nothing at all.
+    if yield_cpu {
+        win::lower_priority(&child);
+    }
+    // If QClipz dies without stopping (crash, panic = "abort", Task Manager), Windows ends
+    // ffmpeg with it instead of leaving a recorder running in the background.
+    win::kill_with_app(&child);
     sleep(Duration::from_millis(900)).await;
     if let Ok(Some(_)) = child.try_wait() {
         return Err(format!("ffmpeg failed to start:\n{}", log_tail()));
@@ -214,15 +307,28 @@ fn discard_tracks(tracks: Vec<audio::Track>) {
     }
 }
 
-// Start audio tracks and the video ffmpeg for `area`. Returns the session and the backend used.
-async fn begin(p: &RecordParams, area: &Rect, backend: Backend) -> Result<(Session, Backend), String> {
+// The moment a recording was asked for. Audio byte 0 and video pts 0 are this moment, and
+// the countdown counts from it.
+#[derive(Clone, Copy)]
+struct Timeline {
+    start: Instant,
+    epoch_us: i64,
+}
+
+impl Timeline {
+    fn now() -> Self {
+        Timeline { start: Instant::now(), epoch_us: now_us() }
+    }
+}
+
+// Start audio tracks and the video ffmpeg for `area`, trying `candidates` in order.
+// Returns the session and the backend used.
+async fn begin(p: &RecordParams, area: &Rect, candidates: &[Backend], t: Timeline) -> Result<(Session, Backend), String> {
     let out = PathBuf::from(&p.output_path);
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {}", dir.display(), e))?;
     }
-    // Shared timeline: audio byte 0 and video pts 0 are this moment.
-    let start = Instant::now();
-    let epoch_us = now_us();
+    let Timeline { start, epoch_us } = t;
     let mut tracks = Vec::new();
     if p.system_audio {
         tracks.push(audio::Track::start(&audio::Source::System, part(&out, "system.raw"), start)?);
@@ -238,16 +344,23 @@ async fn begin(p: &RecordParams, area: &Rect, backend: Backend) -> Result<(Sessi
     }
 
     let video = part(&out, "part.mp4");
-    let spawned = match spawn_recorder(&record_args(backend, p, area, &video, epoch_us)).await {
-        Ok(c) => Ok((c, backend)),
-        // Desktop Duplication can be unavailable (remote desktop, old drivers): fall back to GDI.
-        Err(_) if backend != Backend::Gdi => spawn_recorder(&record_args(Backend::Gdi, p, area, &video, epoch_us))
+    let cut_s = p.countdown_ms.min(60_000) as f64 / 1000.0;
+    // Try each capture method in turn: Desktop Duplication can be unavailable (hybrid GPUs,
+    // remote desktop, old drivers), Graphics Capture too (VMs), GDI almost always works.
+    let mut spawned = Err("no capture method available".to_string());
+    for b in candidates {
+        spawned = spawn_recorder(&record_args(*b, p, area, &video, epoch_us, cut_s), !matches!(b, Backend::Dda { .. }))
             .await
-            .map(|c| (c, Backend::Gdi)),
-        Err(e) => Err(e),
-    };
+            .map(|c| (c, *b));
+        if spawned.is_ok() {
+            break;
+        }
+    }
     match spawned {
-        Ok((child, used)) => Ok((Session { child, out, video, tracks, boost: p.boost_audio }, used)),
+        Ok((child, used)) => {
+            let starts_at_ms = (epoch_us / 1000) as u64 + p.countdown_ms.min(60_000);
+            Ok((Session { child, out, video, tracks, boost: p.boost_audio, starts_at_ms }, used))
+        }
         Err(e) => {
             discard_tracks(tracks);
             let _ = std::fs::remove_file(&video);
@@ -272,7 +385,13 @@ fn end(mut s: Session) -> Result<PathBuf, String> {
     for t in &mut s.tracks {
         t.stop()?;
     }
-    video_done?;
+    if let Err(e) = video_done {
+        if e == NOTHING_CAPTURED {
+            let _ = std::fs::remove_file(&s.video);
+            discard_tracks(s.tracks);
+        }
+        return Err(e);
+    }
     if !s.video.exists() {
         return Err(format!("recording file was not created:\n{}", log_tail()));
     }
@@ -308,7 +427,15 @@ fn end(mut s: Session) -> Result<PathBuf, String> {
     }
     args.extend(["-movflags", "+faststart"].map(String::from));
     args.push(s.out.to_string_lossy().into_owned());
-    run_ffmpeg(&args, "saving the recording")?;
+    if let Err(e) = run_ffmpeg(&args, "saving the recording") {
+        // The capture ended before a single frame arrived.
+        if e.contains("does not contain any stream") {
+            let _ = std::fs::remove_file(&s.video);
+            discard_tracks(s.tracks);
+            return Err(NOTHING_CAPTURED.into());
+        }
+        return Err(e);
+    }
 
     let _ = std::fs::remove_file(&s.video);
     for t in &s.tracks {
@@ -342,6 +469,8 @@ fn boost_filter(audio_inputs: &[String], graph: &str) -> String {
 struct Started {
     area: Rect,
     backend: &'static str,
+    // When the video begins, after any countdown (ms since the Unix epoch).
+    starts_at: u64,
 }
 
 #[tauri::command]
@@ -350,6 +479,17 @@ async fn start_record(
     state: tauri::State<'_, Recorder>,
     params: RecordParams,
 ) -> Result<Started, String> {
+    // Clears `starting` however this function returns.
+    struct Starting<'a>(&'a AtomicBool);
+    impl Drop for Starting<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    if state.starting.swap(true, Ordering::SeqCst) {
+        return Err("a recording is already starting".into());
+    }
+    let _starting = Starting(&state.starting);
     if state.active.lock().unwrap().is_some() {
         return Err("a recording is already running".into());
     }
@@ -366,31 +506,49 @@ async fn start_record(
         let r = win::window_bounds(h).ok_or("couldn't read the window's position")?;
         area = Rect { x: r.left, y: r.top, width: (r.right - r.left) as u32, height: (r.bottom - r.top) as u32 };
     }
+    // Windows that span two screens get clipped to the screen holding most of them, so they
+    // can use a fast single-monitor capture.
+    let monitors = win::monitors();
+    if params.window_hwnd.is_some()
+        && !monitors.iter().any(|m| area.inside(&m.rect))
+        && let Some(m) = monitors.iter().max_by_key(|m| overlap(&area, &m.rect))
+    {
+        area = clip(&area, &m.rect);
+    }
     area.width &= !1;
     area.height &= !1;
     if area.width < 16 || area.height < 16 {
         return Err("the area must be at least 16×16".into());
     }
 
-    // Windows that span two screens get clipped to the screen holding most of them.
-    let outputs = win::dxgi_outputs();
-    if params.window_hwnd.is_some()
-        && pick_backend(&area, &outputs) == Backend::Gdi
-        && let Some(o) = outputs.iter().max_by_key(|o| overlap(&area, o))
-    {
-        area = clip(&area, o);
-    }
-
-    let (session, used) = begin(&params, &area, pick_backend(&area, &outputs)).await?;
-    *state.active.lock().unwrap() = Some(session);
-    // The floating controls and border are hidden from capture, so they never show up in the video.
-    let _ = open_recording_chrome(&app, &area, params.show_border);
+    // Everything the user sees happens now; ffmpeg's startup runs under the countdown.
+    let t = Timeline::now();
+    let countdown = params.countdown_ms.min(60_000);
     if params.hide_main
         && let Some(main) = app.get_webview_window("main")
     {
         let _ = main.hide();
     }
-    Ok(Started { area, backend: if used == Backend::Gdi { "gdi" } else { "dda" } })
+    if countdown > 0 {
+        let _ = show_countdown(&app, &area, (t.epoch_us / 1000) as u64 + countdown);
+    }
+
+    let candidates = backends(&area, &win::dxgi_outputs(), &monitors, !state.dda_broken.load(Ordering::SeqCst));
+    let (session, used) = match begin(&params, &area, &candidates, t).await {
+        Ok(v) => v,
+        Err(e) => {
+            close_recording_chrome(&app);
+            return Err(e);
+        }
+    };
+    if matches!(candidates.first(), Some(Backend::Dda { .. })) && !matches!(used, Backend::Dda { .. }) {
+        state.dda_broken.store(true, Ordering::SeqCst);
+    }
+    let starts_at = session.starts_at_ms;
+    *state.active.lock().unwrap() = Some(session);
+    // The floating controls and border are hidden from capture, so they never show up in the video.
+    let _ = open_recording_chrome(&app, &area, params.show_border, used, starts_at);
+    Ok(Started { area, backend: used.name(), starts_at })
 }
 
 fn overlap(a: &Rect, o: &win::Rect) -> i64 {
@@ -467,7 +625,69 @@ fn border(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     Ok(w)
 }
 
-fn open_recording_chrome(app: &tauri::AppHandle, area: &Rect, show_border: bool) -> tauri::Result<()> {
+// Big countdown over the area, created at launch like the bar (see `recbar`).
+fn countdown_window(app: &tauri::AppHandle) -> tauri::Result<tauri::WebviewWindow> {
+    if let Some(w) = app.get_webview_window("countdown") {
+        return Ok(w);
+    }
+    let w = helper_window(app, "countdown", serde_json::json!({ "view": "countdown", "endsAt": 0 }))
+        .inner_size(COUNTDOWN_SIZE, COUNTDOWN_SIZE)
+        .transparent(true)
+        .focused(false)
+        .focusable(false)
+        .build()?;
+    exclude(&w);
+    w.set_ignore_cursor_events(true)?;
+    Ok(w)
+}
+
+const COUNTDOWN_SIZE: f64 = 220.0;
+
+// Bumped whenever a countdown starts or recording chrome closes, so a timer from an older
+// countdown never hides a newer one.
+static COUNTDOWN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn monitor_at<'a>(monitors: &'a [tauri::Monitor], x: i32, y: i32) -> Option<&'a tauri::Monitor> {
+    monitors.iter().find(|m| {
+        let (p, s) = (m.position(), m.size());
+        x >= p.x && y >= p.y && x < p.x + s.width as i32 && y < p.y + s.height as i32
+    })
+}
+
+fn show_countdown(app: &tauri::AppHandle, area: &Rect, ends_at_ms: u64) -> tauri::Result<()> {
+    let w = countdown_window(app)?;
+    let (cx, cy) = (area.x + area.width as i32 / 2, area.y + area.height as i32 / 2);
+    let monitors = app.available_monitors()?;
+    let scale = monitor_at(&monitors, cx, cy).map_or(1.0, |m| m.scale_factor());
+    let size = (COUNTDOWN_SIZE * scale) as i32;
+    w.set_size(tauri::LogicalSize::new(COUNTDOWN_SIZE, COUNTDOWN_SIZE))?;
+    w.set_position(tauri::PhysicalPosition::new(cx - size / 2, cy - size / 2))?;
+    let _ = app.emit_to("countdown", "countdown-start", serde_json::json!({ "endsAt": ends_at_ms }));
+    w.show()?;
+
+    let generation = COUNTDOWN_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    // Gone a little before the first kept frame, so even a capture method that can't leave
+    // QClipz's windows out (GDI) never records the last digit.
+    let wait = Duration::from_millis(ends_at_ms.saturating_sub((now_us() / 1000) as u64 + 250));
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        sleep(wait).await;
+        if COUNTDOWN_GEN.load(Ordering::SeqCst) == generation
+            && let Some(w) = app.get_webview_window("countdown")
+        {
+            let _ = w.hide();
+        }
+    });
+    Ok(())
+}
+
+fn open_recording_chrome(
+    app: &tauri::AppHandle,
+    area: &Rect,
+    show_border: bool,
+    backend: Backend,
+    starts_at_ms: u64,
+) -> tauri::Result<()> {
     if show_border {
         let w = border(app)?;
         let (bw, bh) = (area.width + 2 * BORDER as u32, area.height + 2 * BORDER as u32);
@@ -482,33 +702,44 @@ fn open_recording_chrome(app: &tauri::AppHandle, area: &Rect, show_border: bool)
     // Floating stop bar, top-center of the screen being recorded.
     let monitors = app.available_monitors()?;
     let (cx, cy) = (area.x + area.width as i32 / 2, area.y + area.height as i32 / 2);
-    let m = monitors
-        .iter()
-        .find(|m| {
-            let (p, s) = (m.position(), m.size());
-            cx >= p.x && cy >= p.y && cx < p.x + s.width as i32 && cy < p.y + s.height as i32
-        })
-        .or(monitors.first());
     let bar = recbar(app)?;
-    if let Some(m) = m {
+    if let Some(m) = monitor_at(&monitors, cx, cy).or(monitors.first()) {
         let scale = m.scale_factor();
+        let (bw, bh) = ((BAR_W * scale) as i32, (56.0 * scale) as i32);
+        let margin = (16.0 * scale) as i32;
+        let (mx, my, mh) = (m.position().x, m.position().y, m.size().height as i32);
+        let mut x = mx + (m.size().width as i32 - bw) / 2;
+        let mut y = my + margin;
+        // GDI capture can't leave QClipz's windows out (they'd show as a black box), so put
+        // the bar outside the area when there's room: below it, else above it.
+        if backend == Backend::Gdi {
+            let below = area.y + area.height as i32 + BORDER + margin;
+            let above = area.y - BORDER - margin - bh;
+            if below + bh <= my + mh {
+                y = below;
+            } else if above >= my {
+                y = above;
+            }
+            x = (cx - bw / 2).clamp(mx, mx + m.size().width as i32 - bw);
+        }
         bar.set_size(tauri::LogicalSize::new(BAR_W, 56.0))?;
-        bar.set_position(tauri::PhysicalPosition::new(
-            m.position().x + (m.size().width as i32 - (BAR_W * scale) as i32) / 2,
-            m.position().y + (16.0 * scale) as i32,
-        ))?;
+        bar.set_position(tauri::PhysicalPosition::new(x, y))?;
     }
-    let started = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let _ = app.emit_to("recbar", "recbar-start", serde_json::json!({ "startedAt": started, "area": area }));
+    let _ = app.emit_to("recbar", "recbar-start", serde_json::json!({ "startedAt": starts_at_ms, "area": area }));
     bar.show()?;
+    // Normally the countdown's own timer has closed it by now; make sure, if it has run out
+    // (a slow capture startup can outlast a short countdown).
+    if (now_us() / 1000) as u64 + 250 >= starts_at_ms
+        && let Some(w) = app.get_webview_window("countdown")
+    {
+        let _ = w.hide();
+    }
     Ok(())
 }
 
 fn close_recording_chrome(app: &tauri::AppHandle) {
-    for label in ["recbar", "border"] {
+    COUNTDOWN_GEN.fetch_add(1, Ordering::SeqCst);
+    for label in ["recbar", "border", "countdown"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.hide();
         }
@@ -522,22 +753,41 @@ fn finish(mut child: Child) -> Result<(), String> {
     }
     let status = child.wait().map_err(|e| format!("wait ffmpeg: {}", e))?;
     if !status.success() {
-        return Err(format!("ffmpeg exited with {:?}:\n{}", status.code(), log_tail()));
+        let tail = log_tail();
+        // Graphics Capture only sends a frame when the screen changes.
+        if tail.contains("Output file is empty") {
+            return Err(NOTHING_CAPTURED.into());
+        }
+        return Err(format!("ffmpeg exited with {:?}:\n{}", status.code(), tail));
     }
     Ok(())
 }
 
+const NOTHING_CAPTURED: &str = "Nothing was recorded: no picture arrived from the screen.\nTry again. If it keeps happening, pick a smaller area or a lower resolution.";
+
 #[tauri::command]
-async fn stop_record(app: tauri::AppHandle, state: tauri::State<'_, Recorder>) -> Result<String, String> {
+// Ok(None) when stopped during the countdown: nothing was recorded, so nothing is kept.
+async fn stop_record(app: tauri::AppHandle, state: tauri::State<'_, Recorder>) -> Result<Option<String>, String> {
     close_recording_chrome(&app);
     let session = state.active.lock().unwrap().take().ok_or("no recording in progress")?;
+    if ((now_us() / 1000) as u64) < session.starts_at_ms {
+        tauri::async_runtime::spawn_blocking(move || cancel(session)).await.map_err(|e| e.to_string())?;
+        return Ok(None);
+    }
     let out = tauri::async_runtime::spawn_blocking(move || end(session))
         .await
         .map_err(|e| e.to_string())??;
     // Let the webview load this one file through the asset protocol for preview.
     app.asset_protocol_scope().allow_file(&out).map_err(|e| e.to_string())?;
     *state.last.lock().unwrap() = Some(out.clone());
-    Ok(out.to_string_lossy().into_owned())
+    Ok(Some(out.to_string_lossy().into_owned()))
+}
+
+// Stop capture and remove everything it wrote.
+fn cancel(s: Session) {
+    let _ = finish(s.child);
+    discard_tracks(s.tracks);
+    let _ = std::fs::remove_file(&s.video);
 }
 
 #[tauri::command]
@@ -762,10 +1012,8 @@ async fn finish_selection(app: tauri::AppHandle, selection: Option<Selection>) -
     close_overlays(&app);
     let recording = selection.as_ref().is_some_and(|s| s.record);
     // When recording straight away the main window stays hidden (start_record hides it anyway).
-    if !recording && let Some(main) = app.get_webview_window("main") {
-        let _ = main.show();
-        let _ = main.unminimize();
-        let _ = main.set_focus();
+    if !recording {
+        show_main(app.clone());
     }
     if let Some(s) = selection {
         app.emit_to("main", "area-selected", s).map_err(|e| e.to_string())?;
@@ -793,7 +1041,12 @@ fn show_main(app: tauri::AppHandle) {
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.show();
         let _ = main.unminimize();
+        // Stop is clicked on the bar, which never takes focus, so Windows' foreground lock
+        // would leave the main window behind whatever was in front. A brief topmost raise
+        // brings it forward anyway.
+        let _ = main.set_always_on_top(true);
         let _ = main.set_focus();
+        let _ = main.set_always_on_top(false);
     }
 }
 
@@ -810,9 +1063,20 @@ pub fn run() {
             if let Some(main) = app.get_webview_window("main") {
                 exclude(&main);
             }
-            let handle = app.handle();
-            recbar(handle)?;
-            border(handle)?;
+            // Everything else waits until the main window is up, so launching feels instant:
+            // each helper window starts its own browser renderer, and the capture check runs
+            // ffmpeg. A recording started before they're ready creates what it needs itself.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                sleep(Duration::from_millis(1200)).await;
+                let _ = recbar(&handle);
+                let _ = border(&handle);
+                let _ = countdown_window(&handle);
+                let ok = tauri::async_runtime::spawn_blocking(ensure_dda).await.unwrap_or(false);
+                if !ok {
+                    handle.state::<Recorder>().dda_broken.store(true, Ordering::SeqCst);
+                }
+            });
             Ok(())
         })
         .on_window_event(|w, e| {
@@ -842,7 +1106,11 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event
                 && let Some(session) = app.state::<Recorder>().active.lock().unwrap().take()
             {
-                let _ = end(session);
+                if ((now_us() / 1000) as u64) < session.starts_at_ms {
+                    cancel(session);
+                } else {
+                    let _ = end(session);
+                }
             }
         });
 }
@@ -852,16 +1120,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn picks_dda_only_inside_one_monitor() {
+    fn picks_capture_methods_best_first() {
         let outs = [
             win::Rect { left: 0, top: 0, right: 1920, bottom: 1080 },
             win::Rect { left: 1920, top: 159, right: 3286, bottom: 927 },
         ];
+        let mons = [
+            win::Monitor { handle: 11, rect: outs[0] },
+            win::Monitor { handle: 22, rect: outs[1] },
+        ];
         let on2 = Rect { x: 2221, y: 259, width: 280, height: 500 };
-        assert_eq!(pick_backend(&on2, &outs), Backend::Dda { output: 1, ox: 301, oy: 100 });
+        let wgc2 = Backend::Wgc { monitor: 22, left: 301, top: 100, right: 785, bottom: 168 };
+        assert_eq!(
+            backends(&on2, &outs, &mons, true),
+            [Backend::Dda { output: 1, ox: 301, oy: 100 }, wgc2, Backend::Gdi]
+        );
+        // Desktop Duplication known broken (hybrid GPU): Graphics Capture first.
+        assert_eq!(backends(&on2, &outs, &mons, false), [wgc2, Backend::Gdi]);
+        // On hybrid laptops DXGI may list no outputs at all; Graphics Capture still applies.
+        assert_eq!(backends(&on2, &[], &mons, true), [wgc2, Backend::Gdi]);
         let spans = Rect { x: 1800, y: 200, width: 400, height: 300 };
-        assert_eq!(pick_backend(&spans, &outs), Backend::Gdi);
+        assert_eq!(backends(&spans, &outs, &mons, true), [Backend::Gdi]);
         assert_eq!(clip(&spans, &outs[0]), Rect { x: 1800, y: 200, width: 120, height: 300 });
+    }
+
+    #[test]
+    fn countdown_drops_frames_until_it_ends() {
+        let p = RecordParams {
+            output_path: "a.mp4".into(),
+            fps: 30,
+            area: Rect { x: 0, y: 0, width: 640, height: 360 },
+            window_hwnd: None,
+            audio_device: None,
+            system_audio: false,
+            boost_audio: false,
+            output_short_side: None,
+            draw_mouse: true,
+            show_border: false,
+            hide_main: false,
+            countdown_ms: 3000,
+        };
+        let wgc = Backend::Wgc { monitor: 7, left: 0, top: 0, right: 1280, bottom: 720 };
+        let args = record_args(wgc, &p, &p.area, Path::new("a.part.mp4"), 1_000_000, 3.0).join(" ");
+        assert!(args.contains("gfxcapture=hmonitor=7:max_framerate=30:capture_cursor=1"), "{args}");
+        assert!(args.contains(r"select='gte(t\,3.000)'"), "{args}");
+        let none = record_args(wgc, &p, &p.area, Path::new("a.part.mp4"), 1_000_000, 0.0).join(" ");
+        assert!(!none.contains("select="), "{none}");
     }
 }
 
@@ -904,9 +1208,10 @@ mod sync_probe {
             draw_mouse: false,
             show_border: false,
             hide_main: false,
+            countdown_ms: 0,
         };
-        let backend = pick_backend(&area, &win::dxgi_outputs());
-        let (session, used) = tauri::async_runtime::block_on(begin(&p, &area, backend)).unwrap();
+        let candidates = backends(&area, &win::dxgi_outputs(), &win::monitors(), true);
+        let (session, used) = tauri::async_runtime::block_on(begin(&p, &area, &candidates, Timeline::now())).unwrap();
         std::thread::sleep(Duration::from_secs(std::env::var("QZ_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(11)));
         let path = end(session).unwrap();
         println!("backend {used:?} -> {}", path.display());

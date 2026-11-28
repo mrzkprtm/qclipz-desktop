@@ -6,7 +6,7 @@ import { availableMonitors } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { ASPECTS } from "./Selector";
-import { timecode } from "./Chrome";
+import { secondsLeft, timecode } from "./Chrome";
 import {
   IconArea, IconCheck, IconClose, IconCrop, IconFolder, IconMic, IconOpen, IconPlay, IconSpeaker,
   IconRefresh, IconScreen, IconSearch, IconStop, IconTrash, IconWindow,
@@ -40,6 +40,7 @@ interface Problem {
 // Shorter side of the output video; 0 keeps the captured size.
 const RESOLUTIONS = [0, 2160, 1440, 1080, 720, 480];
 const FPS = [24, 30, 60];
+const COUNTDOWNS = [1, 2, 3, 5, 10]; // seconds
 const even = (n: number) => Math.max(2, Math.floor(n / 2) * 2);
 const round2 = (n: number) => Math.round(n / 2) * 2; // matches ffmpeg scale=-2
 
@@ -112,6 +113,8 @@ export default function App() {
   const [drawMouse, setDrawMouse] = usePersisted("cursor", true);
   const [showBorder, setShowBorder] = usePersisted("border", true);
   const [hideWhileRecording, setHide] = usePersisted("hide", true);
+  const [countdownOn, setCountdownOn] = usePersisted("countdown", true);
+  const [countdownSecs, setCountdownSecs] = usePersisted("countdownSecs", 3);
   const [audioOn, setAudioOn] = usePersisted("audio", false); // microphone
   const [systemAudio, setSystemAudio] = usePersisted("systemAudio", false);
   const [boostAudio, setBoostAudio] = usePersisted("boostAudio", true);
@@ -153,6 +156,16 @@ export default function App() {
   const selectedWindow = windows.find((w) => w.hwnd === hwnd);
   const busy = phase !== "idle" && phase !== "review";
   const live = phase === "recording" || phase === "stopping";
+  // Recording has been started but the countdown is still running.
+  const counting = (phase === "starting" || phase === "recording") && now < startedAt;
+
+  function onairSub() {
+    if (phase === "starting") return counting ? "Get ready…" : "Starting…";
+    if (phase === "stopping") return "Saving…";
+    if (counting) return <><IconStop size={12} /> Cancel <kbd>Ctrl R</kbd></>;
+    if (live) return <><IconStop size={12} /> Stop <kbd>Ctrl R</kbd></>;
+    return <>Record <kbd>Ctrl R</kbd></>;
+  }
 
   // Only the newest reply wins, so overlapping refreshes can't show a stale file.
   const snapSeq = useRef(0);
@@ -243,7 +256,7 @@ export default function App() {
   }, [audioOn, systemAudio]);
 
   useEffect(() => {
-    if (phase !== "recording") return;
+    if (phase !== "recording" && phase !== "starting") return;
     const id = setInterval(() => setNow(Date.now()), 250);
     return () => clearInterval(id);
   }, [phase]);
@@ -260,9 +273,13 @@ export default function App() {
       return setError({ title: "No microphone selected.", detail: "Pick one under Audio, or turn Microphone off." });
     if (!folder) return setError({ title: "Choose a folder to save recordings in." });
 
+    const countdownMs = countdownOn ? countdownSecs * 1000 : 0;
+    // Show the countdown right away; the backend confirms the exact start below.
+    setStartedAt(Date.now() + countdownMs);
+    setNow(Date.now());
     setPhase("starting");
     try {
-      const started = await invoke<{ area: Rect; backend: string }>("start_record", {
+      const started = await invoke<{ area: Rect; backend: string; startsAt: number }>("start_record", {
         params: {
           outputPath: `${folder}\\QClipz ${stamp()}.mp4`,
           fps,
@@ -275,10 +292,11 @@ export default function App() {
           drawMouse,
           showBorder,
           hideMain: hideWhileRecording || !!override,
+          countdownMs,
         },
       });
       setRecArea(started.area);
-      setStartedAt(Date.now());
+      setStartedAt(started.startsAt);
       setNow(Date.now());
       setPhase("recording");
     } catch (e) {
@@ -291,7 +309,13 @@ export default function App() {
   async function stop() {
     setPhase("stopping");
     try {
-      const path = await invoke<string>("stop_record");
+      // null: stopped during the countdown, so nothing was recorded.
+      const path = await invoke<string | null>("stop_record");
+      if (path === null) {
+        setPhase("idle");
+        invoke("show_main");
+        return;
+      }
       setOutputPath(path);
       setVideoInfo(null);
       setCropping(false);
@@ -612,6 +636,17 @@ export default function App() {
           <label className="switch"><span>Show cursor</span><input type="checkbox" checked={drawMouse} onChange={(e) => setDrawMouse(e.target.checked)} /><span className="track" /></label>
           <label className="switch"><span>Red border while recording</span><input type="checkbox" checked={showBorder} onChange={(e) => setShowBorder(e.target.checked)} /><span className="track" /></label>
           <label className="switch"><span>Hide QClipz while recording</span><input type="checkbox" checked={hideWhileRecording} onChange={(e) => setHide(e.target.checked)} /><span className="track" /></label>
+          <label className="switch"><span>Countdown before recording</span><input type="checkbox" checked={countdownOn} onChange={(e) => setCountdownOn(e.target.checked)} /><span className="track" /></label>
+          {countdownOn && (
+            <label className="row">
+              <span>Countdown length</span>
+              <select className="field" value={countdownSecs} onChange={(e) => setCountdownSecs(+e.target.value)}>
+                {COUNTDOWNS.map((n) => (
+                  <option key={n} value={n}>{n} {n === 1 ? "second" : "seconds"}</option>
+                ))}
+              </select>
+            </label>
+          )}
 
           <h2>Audio</h2>
           <label className="switch">
@@ -669,12 +704,8 @@ export default function App() {
             disabled={phase === "starting" || phase === "stopping" || phase === "saving"}
             aria-label={live ? "Stop recording" : "Start recording"}
           >
-            <span className="onair-letters tnum">{live ? timecode(now - startedAt) : "ON AIR"}</span>
-            <span className="onair-sub">
-              {phase === "starting" ? "Starting…" : phase === "stopping" ? "Saving…" : live
-                ? <><IconStop size={12} /> Stop <kbd>Ctrl R</kbd></>
-                : <>Record <kbd>Ctrl R</kbd></>}
-            </span>
+            <span className="onair-letters tnum">{counting ? secondsLeft(startedAt, now) : live ? timecode(now - startedAt) : "ON AIR"}</span>
+            <span className="onair-sub">{onairSub()}</span>
           </button>
         </div>
       </aside>

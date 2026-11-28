@@ -36,6 +36,8 @@ export function RecBar({ cfg: initial }: { cfg: RecBarConfig }) {
     };
   }, []);
 
+  const counting = now < cfg.startedAt;
+
   function stop() {
     setStopping(true);
     emitTo("main", "recbar", "stop");
@@ -46,10 +48,17 @@ export function RecBar({ cfg: initial }: { cfg: RecBarConfig }) {
       <span className="recbar-grip" data-tauri-drag-region title="Drag to move">
         <IconGrip size={16} />
       </span>
-      <span className="recbar-sign" data-tauri-drag-region>
-        <span className="recbar-onair" data-tauri-drag-region>ON AIR</span>
-        <span className="recbar-time tnum" data-tauri-drag-region>{timecode(now - cfg.startedAt)}</span>
-      </span>
+      {counting ? (
+        <span className="recbar-sign armed" data-tauri-drag-region>
+          <span className="recbar-onair" data-tauri-drag-region>STARTS IN</span>
+          <span className="recbar-time tnum" data-tauri-drag-region>{secondsLeft(cfg.startedAt, now)}</span>
+        </span>
+      ) : (
+        <span className="recbar-sign" data-tauri-drag-region>
+          <span className="recbar-onair" data-tauri-drag-region>ON AIR</span>
+          <span className="recbar-time tnum" data-tauri-drag-region>{timecode(now - cfg.startedAt)}</span>
+        </span>
+      )}
       <span className="recbar-size tnum" data-tauri-drag-region>
         {cfg.area.width}×{cfg.area.height}
       </span>
@@ -58,8 +67,44 @@ export function RecBar({ cfg: initial }: { cfg: RecBarConfig }) {
       </button>
       <button className="recbar-stop" onClick={stop} disabled={stopping}>
         <IconStop size={14} />
-        {stopping ? "Saving…" : "Stop"}
+        {stopping ? (counting ? "Cancelling…" : "Saving…") : counting ? "Cancel" : "Stop"}
       </button>
+    </div>
+  );
+}
+
+// Whole seconds left until `endsAt`, counting 3, 2, 1.
+export function secondsLeft(endsAt: number, now: number) {
+  return Math.max(0, Math.ceil((endsAt - now) / 1000));
+}
+
+export interface CountdownConfig {
+  endsAt: number; // ms since epoch
+}
+
+// Big pre-roll number over the area. Like the bar, it's created once and reused.
+export function Countdown({ cfg: initial }: { cfg: CountdownConfig }) {
+  const [endsAt, setEndsAt] = useState(initial.endsAt);
+  const [now, setNow] = useState(Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 100);
+    const un = listen<CountdownConfig>("countdown-start", (e) => {
+      setEndsAt(e.payload.endsAt);
+      setNow(Date.now());
+    });
+    return () => {
+      clearInterval(id);
+      un.then((f) => f());
+    };
+  }, []);
+
+  const left = secondsLeft(endsAt, now);
+  if (left === 0) return null;
+  return (
+    <div className="countdown" role="timer" aria-live="assertive">
+      <span key={left} className="countdown-n tnum">{left}</span>
+      <span className="countdown-sub">Recording starts</span>
     </div>
   );
 }

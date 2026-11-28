@@ -4,7 +4,7 @@ use std::ffi::c_void;
 pub type Hwnd = isize;
 
 #[repr(C)]
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub left: i32,
     pub top: i32,
@@ -273,6 +273,159 @@ pub fn lower_priority(child: &std::process::Child) {
     unsafe { SetPriorityClass(child.as_raw_handle() as isize, BELOW_NORMAL_PRIORITY_CLASS) };
 }
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn EnumDisplayMonitors(
+        hdc: isize,
+        clip: *const Rect,
+        cb: unsafe extern "system" fn(isize, isize, *mut Rect, isize) -> i32,
+        lparam: isize,
+    ) -> i32;
+}
+
+// A display as Windows sees it: its HMONITOR and desktop rectangle in physical px.
+#[derive(Clone, Copy, Debug)]
+pub struct Monitor {
+    pub handle: isize,
+    pub rect: Rect,
+}
+
+unsafe extern "system" fn collect_monitor(h: isize, _dc: isize, r: *mut Rect, lparam: isize) -> i32 {
+    // SAFETY: `lparam` is the `Vec<Monitor>` passed by `monitors` below, alive for the whole
+    // enumeration, and `r` is a valid RECT supplied by EnumDisplayMonitors.
+    unsafe {
+        let out = &mut *(lparam as *mut Vec<Monitor>);
+        out.push(Monitor { handle: h, rect: *r });
+    }
+    1
+}
+
+// Every display, independent of which GPU drives it (unlike DXGI outputs of one adapter).
+pub fn monitors() -> Vec<Monitor> {
+    let mut out: Vec<Monitor> = Vec::new();
+    // SAFETY: the callback only writes into `out`, which outlives the call.
+    unsafe { EnumDisplayMonitors(0, std::ptr::null(), collect_monitor, &mut out as *mut _ as isize) };
+    out
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegSetKeyValueW(key: isize, subkey: *const u16, value: *const u16, kind: u32, data: *const c_void, len: u32) -> i32;
+    fn RegGetValueW(key: isize, subkey: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut c_void, len: *mut u32) -> i32;
+    fn RegDeleteKeyValueW(key: isize, subkey: *const u16, value: *const u16) -> i32;
+}
+
+const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+const GPU_PREFS: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+// The per-app GPU choice from Settings > System > Display > Graphics, if one is set for `exe`.
+pub fn gpu_preference_set(exe: &std::path::Path) -> bool {
+    let (key, name) = (wide(GPU_PREFS), wide(&exe.to_string_lossy()));
+    const RRF_RT_REG_SZ: u32 = 0x2;
+    let mut len = 0u32;
+    // SAFETY: valid NUL-terminated strings; a null data pointer only queries the size.
+    let rc = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), std::ptr::null_mut(), &mut len)
+    };
+    rc == 0
+}
+
+// Set `exe` to the power-saving GPU, as Settings > Graphics > "Power saving" does. On hybrid
+// laptops that is the GPU driving the built-in display, the only one Desktop Duplication works from.
+pub fn prefer_power_saving_gpu(exe: &std::path::Path) -> bool {
+    const REG_SZ: u32 = 1;
+    let (key, name, data) = (wide(GPU_PREFS), wide(&exe.to_string_lossy()), wide("GpuPreference=1;"));
+    // SAFETY: valid NUL-terminated strings; `len` is the byte length of `data` including its NUL.
+    let rc = unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, data.as_ptr() as *const c_void, (data.len() * 2) as u32)
+    };
+    rc == 0
+}
+
+pub fn clear_gpu_preference(exe: &std::path::Path) {
+    let (key, name) = (wide(GPU_PREFS), wide(&exe.to_string_lossy()));
+    // SAFETY: valid NUL-terminated strings.
+    unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) };
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateJobObjectW(attrs: *const c_void, name: *const u16) -> isize;
+    fn SetInformationJobObject(job: isize, class: i32, info: *const c_void, len: u32) -> i32;
+    fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+}
+
+// JOBOBJECT_BASIC_LIMIT_INFORMATION
+#[repr(C)]
+#[derive(Default)]
+struct JobBasicLimits {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+// JOBOBJECT_EXTENDED_LIMIT_INFORMATION (IO_COUNTERS is six u64s)
+#[repr(C)]
+#[derive(Default)]
+struct JobExtendedLimits {
+    basic: JobBasicLimits,
+    io: [u64; 6],
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+// A job that kills its processes when its last handle closes. The handle is never closed
+// by QClipz, so Windows closes it, and ends the processes, when QClipz exits for any reason.
+fn kill_on_close_job() -> Option<isize> {
+    static JOB: std::sync::OnceLock<Option<isize>> = std::sync::OnceLock::new();
+    *JOB.get_or_init(|| {
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+        // SAFETY: null attributes and name are allowed; `info` is a live, correctly sized
+        // JOBOBJECT_EXTENDED_LIMIT_INFORMATION for the duration of the call.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job == 0 {
+                return None;
+            }
+            let mut info = JobExtendedLimits::default();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &info as *const JobExtendedLimits as *const c_void,
+                std::mem::size_of::<JobExtendedLimits>() as u32,
+            );
+            if ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(job)
+        }
+    })
+}
+
+// Tie a child process's lifetime to QClipz. Best effort: without it the child just outlives a crash.
+pub fn kill_with_app(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    if let Some(job) = kill_on_close_job() {
+        // SAFETY: `job` is a valid job handle and the child's handle is open while `child` lives.
+        unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as isize) };
+    }
+}
+
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateRectRgn(l: i32, t: i32, r: i32, b: i32) -> isize;
@@ -298,5 +451,21 @@ pub fn ring_region(h: Hwnd, width: i32, height: i32, thickness: i32) {
         DeleteObject(inner);
         // The system owns `ring` from here on.
         SetWindowRgn(h, ring, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn job_limits_match_win32_layout() {
+        // sizeof(JOBOBJECT_BASIC_LIMIT_INFORMATION) / sizeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION) on x64.
+        assert_eq!(std::mem::size_of::<super::JobBasicLimits>(), 64);
+        assert_eq!(std::mem::size_of::<super::JobExtendedLimits>(), 144);
+    }
+
+    #[test]
+    fn job_is_created() {
+        assert!(super::kill_on_close_job().is_some());
     }
 }

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.3
+
+### Added
+- **Countdown before recording** (on by default, 1–10 seconds, can be turned off). A large number counts down over the area and the floating bar reads *Starts in*, with **Cancel**. Capture starts warming up during the countdown, so the video begins exactly when it ends instead of a second or two after you press Record. Cancelling saves nothing.
+
+### Fixed
+- **The floating bar showed up in recordings as a black box, and the cursor blinked while recording.** On many laptops with two GPUs (Intel + NVIDIA/AMD), Desktop Duplication failed and QClipz fell back to GDI capture, which draws QClipz's own hidden windows black, makes the cursor flicker and records at only a few fps. QClipz now asks Windows to run its own ffmpeg on the power-saving GPU (the one driving the screen), as Settings > Graphics would, so Desktop Duplication works. A choice you made there yourself is never changed. When Desktop Duplication still can't run, QClipz uses Windows Graphics Capture before falling back to GDI.
+- Recording with Desktop Duplication could stay empty on a busy PC (ffmpeg at below-normal priority never got a first frame). An empty recording now gives a clear message and leaves no half-written files behind.
+- After Stop or Cancel, the QClipz window could reappear behind other windows.
+- Starting twice at once (for example `R` in the overlay together with Ctrl+R) could leave a second ffmpeg running. If QClipz crashes, Windows now ends its ffmpeg too.
+- A microphone or speaker that can't be opened is reported when you start, instead of producing a silent track.
+- Arrow-key nudging in the area overlay can no longer move the area off the screen.
+
+### Changed
+- QClipz opens faster: the floating bar, border and countdown windows, and the capture check, are prepared just after the main window appears instead of before.
+- Building from source: `npm run setup:ffmpeg` fetches and checks the ffmpeg sidecar.
+
 ## 0.9.2
 
 ### Fixed

@@ -1,6 +1,6 @@
 [package]
 name = "qclipz-desktop"
-version = "0.9.2"
+version = "0.9.3"
 description = "QClipz screen recorder"
 authors = ["QClipz contributors"]
 license = "MIT"
@@ -13,7 +13,9 @@ edition = "2024"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "qclipz_desktop_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop only (Windows). staticlib/cdylib are for Tauri's mobile targets, and a cdylib
+# overflows the GNU linker's export table.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
