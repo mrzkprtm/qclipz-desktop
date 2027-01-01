@@ -152,10 +152,12 @@ flowchart TB
     CMD -- "event" --> WV
     CMD --> WIN
     CMD --> AUD
-    CMD -- "spawn, 'q' untuk berhenti" --> FF
-    FF -- "video sementara" --> CMD
-    AUD -- "PCM mentah" --> CMD
-    CMD -- "ffmpeg kedua: mux" --> OUT
+    CMD -- "mulai / stop" --> FF
+    FF --> TMPV[/"video sementara"/]
+    AUD --> TMPA[/"audio PCM mentah"/]
+    TMPV --> MUX["ffmpeg kedua<br/>mux saat stop"]
+    TMPA --> MUX
+    MUX --> OUT
 ```
 
 ### Satu bundel, lima jenis jendela
